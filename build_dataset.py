@@ -1,8 +1,8 @@
 import os
 import json
 import glob
-from dataclasses import dataclass, asdict
-from typing import List, Tuple, Optional, Dict
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -54,6 +54,56 @@ class ClipLabel:
     tool_bbox_frames: Dict[int, Tuple[float, float, float, float]]  # frame_idx -> bbox (normalized xyxy)
 
 
+def ensure_dir(path: str) -> None:
+    if path:
+        os.makedirs(path, exist_ok=True)
+
+
+def mediapipe21_to_dhg22(hand_landmarks: List[Tuple[float, float, float]]) -> List[List[float]]:
+    coords = [list(pt) for pt in hand_landmarks]
+    if not coords:
+        return [[0.0, 0.0, 0.0] for _ in range(22)]
+    if len(coords) >= 22:
+        return coords[:22]
+    # Mediapipe Hands는 21개 관절만 제공하므로 마지막 관절을 손목으로 복제해 22개로 맞춘다.
+    wrist = coords[0]
+    while len(coords) < 22:
+        coords.append(wrist.copy())
+    return coords
+
+
+def sequence_to_22joints(sequence: List[List[Tuple[float, float, float]]]) -> List[List[List[float]]]:
+    return [mediapipe21_to_dhg22(frame_landmarks) for frame_landmarks in sequence]
+
+
+def save_frames_for_clip(clip_id: str, frames: List[np.ndarray], frames_root: str) -> List[str]:
+    clip_dir = os.path.join(frames_root, clip_id)
+    ensure_dir(clip_dir)
+    saved_paths: List[str] = []
+    for idx, frame in enumerate(frames):
+        frame_path = os.path.join(clip_dir, f"frame_{idx:02d}.jpg")
+        cv2.imwrite(frame_path, frame)
+        saved_paths.append(frame_path)
+    return saved_paths
+
+
+def build_item_text(tool_label: str) -> str:
+    return f"A person using a {tool_label}."
+
+
+def clip_label_to_training_entry(label: ClipLabel, frame_paths: List[str]) -> Dict[str, Any]:
+    return {
+        "clip_id": label.clip_id,
+        "frames": frame_paths,
+        "left_seq_22": sequence_to_22joints(label.left_hand_landmarks),
+        "right_seq_22": sequence_to_22joints(label.right_hand_landmarks),
+        "item_text": build_item_text(label.tool_label),
+        "inventory_texts": None,
+        "context_text": None,
+        "gesture_text": None,
+    }
+
+
 # ==========================
 # 2) 도구(tool) 프롬프트 정의
 # ==========================
@@ -66,8 +116,30 @@ TOOL_NAMES = [
     "paint brush", "roller", "glue gun",
     "gun", "rifle", "sword", "shield", "axe", "bow"
 ]
-# Grounding DINO 스타일 프롬프트: "knife . pan . spatula . ..."
-TOOL_PROMPT = " . ".join(TOOL_NAMES)
+# Grounding DINO 스타일 프롬프트: "a knife. a pan. a spatula."
+TOOL_PROMPT = ". ".join(f"a {name}" for name in TOOL_NAMES) + "."
+
+
+def resolve_tool_label(raw_label: Any) -> Optional[str]:
+    if isinstance(raw_label, str):
+        raw_lower = raw_label.lower()
+        best_match = None
+        best_len = -1
+        for tool_name in TOOL_NAMES:
+            tool_lower = tool_name.lower()
+            if tool_lower in raw_lower and len(tool_lower) > best_len:
+                best_match = tool_name
+                best_len = len(tool_lower)
+        if best_match:
+            return best_match
+        return raw_label.strip()
+    try:
+        idx = int(raw_label)
+        if 0 <= idx < len(TOOL_NAMES):
+            return TOOL_NAMES[idx]
+    except (TypeError, ValueError):
+        return None
+    return None
 
 
 # ==========================
@@ -174,30 +246,30 @@ def run_object_detector_on_frame(frame_bgr) -> List[DetectedObject]:
 
     # Grounding DINO postprocess
     # box_threshold / text_threshold는 도메인에 맞게 조절 가능
-    BOX_THRESHOLD = 0.25
-    TEXT_THRESHOLD = 0.25
+    BOX_THRESHOLD = 0.15
+    TEXT_THRESHOLD = 0.15
 
     results = gdino_processor.post_process_grounded_object_detection(
-        outputs,
-        inputs,
-        box_threshold=BOX_THRESHOLD,
+        outputs=outputs,
+        input_ids=inputs.get("input_ids"),
+        threshold=BOX_THRESHOLD,
         text_threshold=TEXT_THRESHOLD,
     )[0]
 
     boxes = results["boxes"]     # shape: [N, 4], xyxy (pixel 단위)
     scores = results["scores"]   # [N]
-    labels = results["labels"]   # [N] (텍스트 토큰 index)
+    # 최신 Transformers 버전에서는 labels가 문자열일 수 있으므로 text_labels 우선 사용
+    raw_labels = results.get("text_labels") or results.get("labels")
+    labels = raw_labels if raw_labels is not None else []
 
     w, h = pil_image.size  # (width, height)
 
     det_objects: List[DetectedObject] = []
 
-    for box, score, label_idx in zip(boxes, scores, labels):
-        # label_idx는 TOOL_PROMPT에서 분리된 segments의 index
-        idx = int(label_idx.item())
-        if idx < 0 or idx >= len(TOOL_NAMES):
+    for box, score, raw_label in zip(boxes, scores, labels):
+        label_str = resolve_tool_label(raw_label)
+        if not label_str:
             continue
-        label_str = TOOL_NAMES[idx]
 
         x1, y1, x2, y2 = box.tolist()
         # normalized 좌표로 변환
@@ -227,42 +299,30 @@ def sample_frames_from_clip(clip_path: str, num_frames: int = 10):
         print(f"[WARN] Cannot open clip: {clip_path}")
         return [], []
 
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    if total_frames == 0:
-        cap.release()
-        return [], []
-
-    idxs = np.linspace(0, total_frames - 1, num_frames).astype(int)
-    frames = []
-    frame_map = {i: None for i in idxs}
-    current_idx = 0
-
+    all_frames: List[np.ndarray] = []
     while True:
         ret, frame = cap.read()
         if not ret:
             break
-        if current_idx in frame_map:
-            frame_map[current_idx] = frame.copy()
-        current_idx += 1
-        if current_idx > idxs[-1]:
-            break
+        all_frames.append(frame.copy())
 
     cap.release()
 
-    for idx in idxs:
-        f = frame_map[idx]
-        if f is None:
-            return [], []
-        frames.append(f)
+    total_frames = len(all_frames)
+    if total_frames < num_frames or total_frames == 0:
+        return [], []
 
-    return frames, idxs.tolist()
+    idxs = np.linspace(0, total_frames - 1, num_frames).astype(int)
+    sampled_frames = [all_frames[i] for i in idxs]
+
+    return sampled_frames, idxs.tolist()
 
 
 # ==========================
 # 7) 한 클립 처리: 조건 + 자동 레이블링
 # ==========================
 
-def process_clip_for_dataset(clip_path: str) -> Optional[ClipLabel]:
+def process_clip_for_dataset(clip_path: str) -> Optional[Tuple[ClipLabel, List[np.ndarray]]]:
     """
     요구 조건:
     - 10프레임 샘플링
@@ -306,8 +366,8 @@ def process_clip_for_dataset(clip_path: str) -> Optional[ClipLabel]:
     tool_contact_counts: Dict[Tuple[str, int], int] = {}
     tool_boxes_per_frame: Dict[Tuple[str, int], Dict[int, Tuple[float, float, float, float]]] = {}
 
-    IOU_THRESHOLD = 0.05
-    DIST_THRESHOLD = 0.2
+    IOU_THRESHOLD = 0.02
+    DIST_THRESHOLD = 0.35
 
     for i, frame in enumerate(frames):
         left_box = all_left_boxes[i]
@@ -370,14 +430,17 @@ def process_clip_for_dataset(clip_path: str) -> Optional[ClipLabel]:
     stem = os.path.splitext(os.path.basename(clip_path))[0]
     clip_id = f"{parent_name}_{stem}" if parent_name else stem
 
-    return ClipLabel(
-        clip_id=clip_id,
-        clip_path=clip_path,
-        tool_label=best_label,               # string label
-        frames_used=frame_indices,
-        left_hand_landmarks=all_left_skel,
-        right_hand_landmarks=all_right_skel,
-        tool_bbox_frames=best_tool_boxes,
+    return (
+        ClipLabel(
+            clip_id=clip_id,
+            clip_path=clip_path,
+            tool_label=best_label,               # string label
+            frames_used=frame_indices,
+            left_hand_landmarks=all_left_skel,
+            right_hand_landmarks=all_right_skel,
+            tool_bbox_frames=best_tool_boxes,
+        ),
+        frames,
     )
 
 
@@ -385,26 +448,29 @@ def process_clip_for_dataset(clip_path: str) -> Optional[ClipLabel]:
 # 8) 전체 clips 폴더를 돌면서 데이터셋 구축
 # ==========================
 
-def build_dataset_from_clips(clips_root: str, output_json: str):
+def build_dataset_from_clips(clips_root: str, output_jsonl: str, frames_output_root: str):
     clip_paths = glob.glob(os.path.join(clips_root, "**", "*.mp4"), recursive=True)
     print(f"Found {len(clip_paths)} clips under {clips_root}")
 
-    dataset_entries: List[ClipLabel] = []
+    ensure_dir(os.path.dirname(output_jsonl))
+    ensure_dir(frames_output_root)
 
-    for clip_path in clip_paths:
-        label = process_clip_for_dataset(clip_path)
-        if label is None:
-            continue
-        dataset_entries.append(label)
-        print(f"[OK] {label.clip_id} -> tool: {label.tool_label}")
+    valid_count = 0
+    with open(output_jsonl, "w", encoding="utf-8") as out_f:
+        for clip_path in clip_paths:
+            processed = process_clip_for_dataset(clip_path)
+            if processed is None:
+                continue
+            label, frames = processed
+            frame_paths = save_frames_for_clip(label.clip_id, frames, frames_output_root)
+            entry = clip_label_to_training_entry(label, frame_paths)
+            out_f.write(json.dumps(entry, ensure_ascii=False))
+            out_f.write("\n")
+            valid_count += 1
+            print(f"[OK] {label.clip_id} -> tool: {label.tool_label}")
 
-    print(f"Valid clips: {len(dataset_entries)}")
-
-    serializable = [asdict(e) for e in dataset_entries]
-    with open(output_json, "w", encoding="utf-8") as f:
-        json.dump(serializable, f, indent=2, ensure_ascii=False)
-
-    print(f"Saved dataset to {output_json}")
+    print(f"Valid clips: {valid_count}")
+    print(f"Saved dataset to {output_jsonl}")
 
 
 if __name__ == "__main__":
@@ -413,7 +479,8 @@ if __name__ == "__main__":
     #   clips/
     #     <video_id>/
     #       clip_0000.mp4, clip_0001.mp4, ...
-    CLIPS_ROOT = r"G:\내 드라이브\Research\ContextGesture\YoutubeClip\cooking"
-    OUTPUT_JSON = r"G:\내 드라이브\Research\ContextGesture\YoutubeClip\cooking\gdino_dataset.json"
+    CLIPS_ROOT = r"../dataset/clips"
+    OUTPUT_JSONL = r"../dataset/jsonl/data.jsonl"
+    FRAMES_OUTPUT_DIR = r"../dataset/frames"
 
-    build_dataset_from_clips(CLIPS_ROOT, OUTPUT_JSON)
+    build_dataset_from_clips(CLIPS_ROOT, OUTPUT_JSONL, FRAMES_OUTPUT_DIR)

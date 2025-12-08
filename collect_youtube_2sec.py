@@ -102,7 +102,8 @@ def download_video(url: str, output_dir: str, max_duration: Optional[int] = None
     os.makedirs(os.path.join(output_dir, "full_videos"), exist_ok=True)
 
     ydl_opts = {
-        "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/mp4",
+        # Prefer mp4 video streams whose codec does not start with "av01" (AV1); fall back to generic mp4.
+        "format": "bestvideo[ext=mp4][vcodec!^=av01]+bestaudio[ext=m4a]/mp4",
         "outtmpl": os.path.join(output_dir, "full_videos", "%(id)s.%(ext)s"),
         "quiet": True,
         "no_warnings": True,
@@ -321,7 +322,7 @@ def main():
     parser.add_argument(
         "--out_dir",
         type=str,
-        default="G:\내 드라이브\Research\ContextGesture\YoutubeClip\cooking",
+        default="../dataset",
         help="Output directory to store videos and clips.",
     )
     parser.add_argument(
